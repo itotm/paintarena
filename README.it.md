@@ -44,7 +44,9 @@ regole sono nuovi, e i robot di CROBOTS non sono compatibili.
   definizione, ripiegamento, cerca e sostituisci, più cursori), tienine quanti vuoi, importali ed
   esportali come file `.pa` per scambiarli con gli amici, e fai partite con 2,
   3 o 4 robot scelti tra i tuoi e gli esempi. Le partite si rivedono fotogramma
-  per fotogramma, con la console dei `print()` e il profilo dei cicli.
+  per fotogramma, con la console dei `print()` e il profilo dei cicli, e in
+  modalità passo passo segui il tuo robot riga per riga, con le sue variabili e
+  i punti di interruzione.
 - **Manuale**: il linguaggio, tutte le funzioni di sistema con un esempio, e
   disegni interattivi (si trascinano i robot e i punti) per coordinate, angoli,
   radar, lanci e trigonometria, con l'indice sul lato.

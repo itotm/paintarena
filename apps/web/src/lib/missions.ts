@@ -2,7 +2,7 @@
 // groups. This module depends on neither Vite nor the DOM, so the tests can
 // check that every mission is solvable.
 
-import { compile, recordMatch, RULES_V0, type Entrant, type Lang, type Match, type Replay, type Rules } from "@paintarena/engine";
+import { compile, recordMatch, RULES_V0, type Entrant, type Lang, type Match, type MatchOptions, type Replay, type Rules } from "@paintarena/engine";
 
 export type Text = Record<Lang, string>;
 
@@ -972,7 +972,12 @@ export function missionOpponents(m: Mission, lang: Lang, samples: (id: string) =
   });
 }
 
+/** Options of a mission's match (the same for the replay and for the step-by-step mode). */
+export function missionOptions(m: Mission, seed: number): MatchOptions {
+  return { seed, rules: missionRules(m), positions: m.positions, paint: m.paint };
+}
+
 /** Plays and records a mission: the user's robot first, then the opponents. */
 export function playMission(m: Mission, entrants: Entrant[], seed: number, profile = false): Replay {
-  return recordMatch(entrants, { seed, profile, rules: missionRules(m), positions: m.positions, paint: m.paint, until: m.until?.() });
+  return recordMatch(entrants, { ...missionOptions(m, seed), profile, until: m.until?.() });
 }

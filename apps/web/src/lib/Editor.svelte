@@ -1,4 +1,10 @@
 <script lang="ts" module>
+  import { Decoration } from "@codemirror/view";
+  import { RangeValue } from "@codemirror/state";
+
+  const BREAKPOINT = new (class extends RangeValue {})();
+  const EXEC_LINE = Decoration.line({ class: "cm-exec-line" });
+
   export interface CostInfo {
     /** Static cost per line (index = line number). */
     cost: Int32Array | null;
@@ -11,7 +17,7 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { EditorView, GutterMarker, drawSelection, gutter, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers } from "@codemirror/view";
-  import { Compartment, EditorState, StateEffect, StateField } from "@codemirror/state";
+  import { Compartment, EditorState, RangeSet, StateEffect, StateField } from "@codemirror/state";
   import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
   import { bracketMatching, indentOnInput, indentUnit } from "@codemirror/language";
   import { lintGutter, setDiagnostics, type Diagnostic as CmDiagnostic } from "@codemirror/lint";
@@ -26,9 +32,17 @@
     lang: Lang;
     /** Basic path (no trigonometry): changes the order of the suggestions. */
     basic?: boolean;
+    /** Step-by-step mode: shows the gutter of the breakpoints. */
+    debug?: boolean;
+    /** Line of the next instruction in step-by-step mode (0: none). */
+    execLine?: number;
+    /** Lines with a breakpoint (a click in their gutter adds or removes one). */
+    breakpoints?: number[];
+    /** Long lines wrap instead of scrolling sideways. */
+    wrap?: boolean;
   }
 
-  let { value = $bindable(), diagnostics, costs, lang, basic = false }: Props = $props();
+  let { value = $bindable(), diagnostics, costs, lang, basic = false, debug = false, execLine = 0, breakpoints = $bindable([]), wrap = false }: Props = $props();
 
   const setCosts = StateEffect.define<CostInfo>();
   const costField = StateField.define<CostInfo>({
@@ -69,6 +83,70 @@
     initialSpacer: () => new CostMarker("99+", 0),
   });
 
+  // --- step by step: breakpoints and the line being run ---
+  const toggleBreakpoint = StateEffect.define<number>();
+  const breakpointField = StateField.define<RangeSet<RangeValue>>({
+    create: (state) => RangeSet.of(untrack(() => breakpoints).filter((n) => n >= 1 && n <= state.doc.lines)
+      .map((n) => BREAKPOINT.range(state.doc.line(n).from)), true),
+    update(set, tr) {
+      set = set.map(tr.changes);
+      for (const e of tr.effects) {
+        if (!e.is(toggleBreakpoint)) continue;
+        let on = false;
+        set.between(e.value, e.value, () => { on = true; });
+        set = on ? set.update({ filter: (from) => from !== e.value }) : set.update({ add: [BREAKPOINT.range(e.value)] });
+      }
+      return set;
+    },
+  });
+  const setExec = StateEffect.define<number>();
+  const execField = StateField.define<number>({
+    create: () => 0,
+    update(v, tr) {
+      for (const e of tr.effects) if (e.is(setExec)) return e.value;
+      return v;
+    },
+    provide: (f) => EditorView.decorations.from(f, (n) => (view) =>
+      n >= 1 && n <= view.state.doc.lines ? Decoration.set([EXEC_LINE.range(view.state.doc.line(n).from)]) : Decoration.none),
+  });
+
+  class BreakpointMarker extends GutterMarker {
+    bp: boolean;
+    exec: boolean;
+    constructor(bp: boolean, exec: boolean) { super(); this.bp = bp; this.exec = exec; }
+    eq(o: BreakpointMarker) { return o.bp === this.bp && o.exec === this.exec; }
+    toDOM() {
+      const el = document.createElement("span");
+      el.className = [this.bp && "bp", this.exec && "exec"].filter(Boolean).join(" ");
+      return el;
+    }
+  }
+
+  const NO_BREAKPOINT = new BreakpointMarker(false, false);
+
+  const breakpointGutter = gutter({
+    class: "cm-bp-gutter",
+    lineMarker(view, line) {
+      let bp = false;
+      view.state.field(breakpointField).between(line.from, line.from, () => { bp = true; });
+      const exec = view.state.field(execField) === view.state.doc.lineAt(line.from).number;
+      // a marker on every line, even if empty, so that hovering shows where a click adds a breakpoint
+      return bp || exec ? new BreakpointMarker(bp, exec) : NO_BREAKPOINT;
+    },
+    lineMarkerChange: (u) => u.startState.field(breakpointField) !== u.state.field(breakpointField)
+      || u.startState.field(execField) !== u.state.field(execField),
+    initialSpacer: () => new BreakpointMarker(true, false),
+    domEventHandlers: {
+      mousedown(view, line) {
+        view.dispatch({ effects: toggleBreakpoint.of(line.from) });
+        return true;
+      },
+    },
+  });
+
+  const debugConf = new Compartment();
+  const wrapConf = new Compartment();
+
   let view = $state.raw<EditorView | null>(null);
 
   // language of tooltips, panels and the accessible label: changed without recreating the editor
@@ -90,6 +168,10 @@
       state: EditorState.create({
         doc: untrack(() => value),
         extensions: [
+          breakpointField,
+          execField,
+          debugConf.of(untrack(() => debug) ? breakpointGutter : []),
+          wrapConf.of(untrack(() => wrap) ? EditorView.lineWrapping : []),
           costField,
           costGutter,
           lineNumbers(),
@@ -109,6 +191,12 @@
           keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
           EditorView.updateListener.of((u) => {
             if (u.docChanged) value = u.state.doc.toString();
+            const set = u.state.field(breakpointField);
+            if (set !== u.startState.field(breakpointField)) {
+              const lines = new Set<number>();
+              set.between(0, u.state.doc.length, (from) => { lines.add(u.state.doc.lineAt(from).number); });
+              breakpoints = [...lines].sort((a, b) => a - b);
+            }
           }),
           EditorView.contentAttributes.of({ spellcheck: "false" }),
         ],
@@ -147,6 +235,26 @@
   $effect(() => {
     view?.dispatch({ effects: basicConf.reconfigure(ideBasic.of(basic)) });
   });
+
+  $effect(() => {
+    view?.dispatch({ effects: debugConf.reconfigure(debug ? breakpointGutter : []) });
+  });
+
+  $effect(() => {
+    view?.dispatch({ effects: wrapConf.reconfigure(wrap ? EditorView.lineWrapping : []) });
+  });
+
+  // the line being run stays in view
+  $effect(() => {
+    const v = view, n = execLine;
+    if (!v) return;
+    untrack(() => {
+      const ok = n >= 1 && n <= v.state.doc.lines;
+      v.dispatch({
+        effects: ok ? [setExec.of(n), EditorView.scrollIntoView(v.state.doc.line(n).from, { y: "nearest", yMargin: 48 })] : setExec.of(0),
+      });
+    });
+  });
 </script>
 
 <div class="editor h-full min-h-80 overflow-hidden rounded-panel border border-line bg-surface" {@attach attach}></div>
@@ -162,6 +270,15 @@
     .cm-activeLineGutter { background: var(--active-line); }
     .cm-selectionBackground, &.cm-focused .cm-selectionBackground { background: var(--selection) !important; }
     .cm-cursor { border-left-color: var(--text); }
+    .cm-exec-line { background: color-mix(in srgb, var(--hot) 22%, transparent); box-shadow: inset 3px 0 0 var(--hot); }
+    .cm-bp-gutter .cm-gutterElement { width: 14px; display: flex; align-items: center; justify-content: center; cursor: pointer; }
+    .cm-bp-gutter .cm-gutterElement:hover::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: color-mix(in srgb, var(--bad) 35%, transparent); }
+    .cm-bp-gutter span { position: relative; display: block; width: 9px; height: 9px; }
+    .cm-bp-gutter .cm-gutterElement:hover span:not(.bp, .exec) { display: none; }
+    .cm-bp-gutter span.bp { border-radius: 50%; background: var(--bad); }
+    .cm-bp-gutter .cm-gutterElement:hover:has(span.bp, span.exec)::before { display: none; }
+    .cm-bp-gutter span.exec::after { content: ""; position: absolute; left: 1px; top: -1px; border-style: solid; border-width: 5.5px 0 5.5px 8px; border-color: transparent transparent transparent var(--hot); }
+    .cm-bp-gutter span.bp.exec::after { left: 2px; top: 0; border-width: 4.5px 0 4.5px 6px; border-left-color: var(--on-accent); }
     .cm-cost-gutter .cm-gutterElement { padding: 0 6px 0 4px; text-align: right; color: var(--cost); font-variant-numeric: tabular-nums; font-size: 0.8em; }
     .cm-cost-gutter .heat { display: inline-block; padding: 0 3px; border-radius: 1px; background: color-mix(in srgb, var(--hot) calc(var(--heat) * 70%), transparent); color: var(--text); }
     .cm-tooltip { background: var(--surface-2); color: var(--text); border: 1px solid var(--line-strong); border-radius: 2px; font-family: var(--font-ui); font-size: 0.85rem; box-shadow: 0 6px 18px rgb(0 0 0 / 0.25); }

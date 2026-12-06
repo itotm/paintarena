@@ -44,7 +44,9 @@ machine and the rules are new, and CROBOTS robots are not compatible.
   search and replace, multiple cursors), keep as many as you like, import and
   export them as `.pa` files to swap them with friends, and run matches with
   2, 3 or 4 robots chosen among yours and the examples. Matches are replayed
-  frame by frame, with a console for `print()` and a cycle profile.
+  frame by frame, with a console for `print()` and a cycle profile, and in
+  step-by-step mode you follow your robot line by line, with its variables
+  and breakpoints.
 - **Manual**: the language, every system function with an example, and
   interactive diagrams (drag the robots and the points) for coordinates,
   angles, the radar, throwing and trigonometry, with a contents panel on the

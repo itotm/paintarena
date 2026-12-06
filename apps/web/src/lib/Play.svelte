@@ -1,15 +1,16 @@
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
-  import { compile, message, MIN_STACK, recordMatch, ROBOT_CLASSES, rulesForClass, smallestClass, type Entrant, type Replay, type RobotClassId } from "@paintarena/engine";
+  import { compile, Debugger, message, MIN_STACK, recordMatch, ROBOT_CLASSES, rulesForClass, smallestClass, type DebugMode, type DebugStop, type Entrant, type MatchOptions, type Replay, type RobotClassId } from "@paintarena/engine";
   import Editor, { type CostInfo } from "./Editor.svelte";
   import Arena from "./Arena.svelte";
   import RichText from "./RichText.svelte";
+  import DebugPanel from "./DebugPanel.svelte";
   import { i18n } from "./i18n.svelte.ts";
   import { samples, sample } from "./samples.ts";
   import { library, resolveRef, sampleRef, userRef, type RobotRef } from "./library.svelte.ts";
   import RobotBar from "./RobotBar.svelte";
   import { load, save } from "./storage.ts";
-  import { forbiddenCalls, missionOpponents, missionRules, missionsFor, playMission, type Mission } from "./missions.ts";
+  import { forbiddenCalls, missionOpponents, missionOptions, missionRules, missionsFor, playMission, type Mission } from "./missions.ts";
   import { progress } from "./progress.svelte.ts";
   import { theme } from "./theme.svelte.ts";
   import { STAIN_TICKS, WALL_PAINT, type Hit } from "./robotArt.ts";
@@ -82,6 +83,7 @@
   function onLibraryChange() {
     editingId = library.current.id;
     source = library.current.source;
+    breakpoints = [];
   }
 
   // --- participants: 2 to 4, chosen among one's own robots and the samples ---
@@ -138,12 +140,16 @@
   let editorIndex = $state(0);
   let seed = $state(m && !m.randomSeed ? 1 : Math.floor(Math.random() * 1_000_000));
   let replay = $state.raw<Replay | null>(null);
-  let replaySource = "";
+  // robots and options of the match, to play it again step by step
+  let setup: { entrants: Entrant[]; opts: MatchOptions } | null = null;
+  let replaySource = $state("");
   let missionOk = $state<boolean | null>(null);
   let tick = $state(0);
   let playing = $state(false);
   const savedSpeed = Number(load("speed"));
   let speed = $state(SPEEDS.includes(savedSpeed) ? savedSpeed : 1);
+  /** Long lines of code wrap instead of scrolling sideways. */
+  let wrap = $state(load("editor.wrap") === "1");
   let hintsShown = $state(0);
 
   const frame = $derived(replay ? replay.frames[Math.min(tick, replay.frames.length - 1)] : null);
@@ -159,7 +165,8 @@
       editorIndex = 0;
       if (m.randomSeed) seed = Math.floor(Math.random() * 1_000_000);
       const others = missionOpponents(m, i18n.lang, (id) => sample(id)?.source);
-      replay = playMission(m, [me, ...others], seed, true);
+      setup = { entrants: [me, ...others], opts: missionOptions(m, seed) };
+      replay = playMission(m, setup.entrants, seed, true);
       missionOk = m.check(replay);
     } else {
       const entrants: Entrant[] = [], colors: string[] = [];
@@ -177,11 +184,13 @@
       if (entrants.length < 2) return;
       save("participants", JSON.stringify(slots));
       matchColors = colors;
-      replay = recordMatch(entrants, { seed, profile: true, rules });
+      setup = { entrants, opts: { seed, rules } };
+      replay = recordMatch(entrants, { ...setup.opts, profile: true });
     }
     replaySource = source;
     tick = 0;
-    playing = true;
+    // step by step, the match starts paused at the robot's first line
+    playing = !debugOn;
   }
 
   // the mission counts as completed only when the replay reaches the end (no spoilers)
@@ -200,7 +209,14 @@
       const n = Math.floor(acc);
       if (n > 0) {
         acc -= n;
-        tick = Math.min(tick + n, end);
+        if (dbg) {
+          // step by step the match stops at the breakpoints
+          remember();
+          const stop = dbg.runTo(Math.min(tick + n, end), breakpointSet);
+          tick = dbg.ticks;
+          dbgVersion++;
+          if (stop === "breakpoint") { dbgStop = stop; playing = false; return; }
+        } else tick = Math.min(tick + n, end);
         if (tick >= end) { playing = false; return; }
       }
       raf = requestAnimationFrame(loop);
@@ -212,8 +228,98 @@
   function togglePlay() {
     if (!replay) return;
     if (tick >= lastTick) tick = 0;
+    dbgStop = null;
     playing = !playing;
   }
+
+  // --- step by step: the robot in the editor runs one line at a time ---
+  let debugOn = $state(false);
+  let breakpoints = $state<number[]>([]);
+  const breakpointSet = $derived(new Set(breakpoints));
+  // the debugger plays the same match as the replay again, kept at the same tick
+  let dbg = $state.raw<Debugger | null>(null);
+  let dbgReplay: Replay | null = null;
+  let dbgVersion = $state(0);
+  let dbgStop = $state<DebugStop | null>(null);
+  let dbgCrossed = $state(false);
+  let dbgPrevious = $state.raw(new Map<string, Int32Array>());
+  const debugReady = $derived(debugOn && !!replay && editorIndex >= 0 && source === replaySource);
+
+  $effect(() => {
+    const t = tick, ready = debugReady, r = replay;
+    untrack(() => {
+      if (!ready || !r || !setup) { dbg = null; dbgReplay = null; return; }
+      if (!dbg || dbgReplay !== r || dbg.ticks > t || (dbg.inTick && dbg.ticks !== t)) {
+        dbg = new Debugger(setup.entrants, setup.opts, editorIndex, r.frames.length - 1);
+        dbgReplay = r;
+        dbgStop = null;
+        dbgCrossed = false;
+        dbgPrevious = new Map();
+      }
+      if (dbg.ticks < t) dbg.runTo(t);
+      dbgVersion++;
+    });
+  });
+
+  const dbgView = $derived.by(() => {
+    void dbgVersion;
+    const d = dbg;
+    if (!d) return null;
+    const stack = d.callStack();
+    return {
+      line: d.line, tick: d.ticks + 1, cycles: d.cycles, stack, globals: d.globals(),
+      locals: stack.length ? d.locals(stack[0]) : [], atEnd: d.atEnd,
+    };
+  });
+
+  /** Keeps the values of the variables, to mark those the next step changes. */
+  function remember() {
+    const v = dbgView;
+    if (!v) return;
+    const map = new Map<string, Int32Array>();
+    for (const g of v.globals) map.set(":" + g.name, g.values);
+    for (const l of v.locals) map.set(v.stack[0].fn + ":" + l.name, l.values);
+    dbgPrevious = map;
+  }
+
+  function debugStep(mode: DebugMode) {
+    if (!dbg || dbg.atEnd) return;
+    playing = false;
+    remember();
+    const before = dbg.ticks;
+    dbgStop = dbg.step(mode, breakpointSet);
+    // the line went on in the next tick: the robot had run out of cycles
+    dbgCrossed = mode !== "tick" && dbgStop === "line" && dbg.ticks > before && dbg.inTick;
+    tick = dbg.ticks;
+    dbgVersion++;
+  }
+
+  function onKey(e: KeyboardEvent) {
+    // F8 and F9: browsers keep F10 (menu bar) and F11 (full screen) for themselves
+    if (!dbg || (e.key !== "F8" && e.key !== "F9") || e.ctrlKey || e.altKey || e.metaKey) return;
+    e.preventDefault();
+    debugStep(e.key === "F8" ? "over" : "into");
+  }
+
+  const dbgMessage = $derived.by(() => {
+    void dbgVersion;
+    const d = dbg;
+    if (!debugOn) return "";
+    if (!d) return !replay ? t("dbgStart") : source !== replaySource ? t("dbgEdited") : editorIndex < 0 ? t("dbgNotPlaying") : "";
+    switch (dbgStop) {
+      case "breakpoint": return t("dbgBreakpoint", d.line);
+      case "error":
+        for (const e of replay?.frames[d.match.tick]?.events ?? [])
+          if (e.t === "error" && e.robot === editorIndex) return message("R_RESTART", [{ code: e.code, args: e.args }, e.line], i18n.lang);
+        break;
+      case "halt": return message("R_HALT", [], i18n.lang);
+      case "out": case "idle":
+        return d.robot.out ? `${names[editorIndex]} ${t("wentOut")}` : message("R_HALT", [], i18n.lang);
+    }
+    if (d.atEnd) return t("dbgEnd");
+    return dbgCrossed ? t("dbgCrossed") : "";
+  });
+
 
   // --- console: messages up to the current tick ---
   interface LogEntry { id: number; tick: number; robot: number; text: string; kind: "print" | "error" | "info" }
@@ -307,15 +413,16 @@
 
 
 
-  // --- sizes: on a wide screen everything must stay in view ---
+  // --- sizes: on a wide screen everything must stay in view, and the
+  // arena takes all the height the playback controls leave free ---
   let innerWidth = $state(1920);
-  let slotW = $state(0), slotH = $state(0);
+  let gridW = $state(0), slotW = $state(0), slotH = $state(0);
   const wide = $derived(innerWidth >= 1280);
   const remPx = 16;
   const arenaSize = $derived.by(() => {
     if (!wide) return Math.max(240, Math.min(slotW, 900));
     // space left free by the side columns at their minimum width
-    const maxByWidth = innerWidth - 2 * 12 - 2 * 12 - (24 + 17) * remPx;
+    const maxByWidth = gridW - 2 * 12 - (24 + 17) * remPx;
     return Math.max(240, Math.floor(Math.min(slotH, maxByWidth)));
   });
 
@@ -324,7 +431,7 @@
   const next = $derived(index >= 0 && index + 1 < pathMissions.length ? pathMissions[index + 1] : null);
 </script>
 
-<svelte:window bind:innerWidth onpagehide={flushMission} />
+<svelte:window bind:innerWidth onpagehide={flushMission} onkeydown={onKey} />
 <svelte:document onvisibilitychange={onPageHidden} />
 
 {#snippet usage(label: string, used: number, max: number)}
@@ -341,58 +448,33 @@
   </span>
 {/snippet}
 
-<div class="grid min-h-0 grid-cols-1 gap-3 md:grid-cols-2 xl:h-full xl:grid-cols-[minmax(24rem,1fr)_var(--arena)_minmax(17rem,24rem)]"
-  style:--arena="{arenaSize}px">
-  <!-- editor -->
-  <section class="flex min-h-0 min-w-0 flex-col gap-2">
-    {#if m}
-      <div class="flex min-h-8 flex-wrap items-center gap-2.5">
-        <h2 class="panel-title text-[0.8rem] text-ink" style:--mk={COLORS[0]}>{t("myRobot")}</h2>
-        <button class="px-2.5 py-0.5 text-xs" onclick={() => (source = starter())}>{t("resetCode")}</button>
-        <span class="text-xs text-dim">{t("undoHint")}</span>
-      </div>
-    {:else}
-      <RobotBar onchange={onLibraryChange} onnotice={(text) => (notice = text)} />
-    {/if}
-    <div class={["relative h-[70vh] xl:h-auto xl:min-h-0 xl:flex-1", dragging && "outline outline-dashed outline-accent"]}
-      role="region" aria-label={t("editorLabel")}
-      ondragover={(e) => { if (!m && e.dataTransfer?.types.includes("Files")) { e.preventDefault(); dragging = true; } }}
-      ondragleave={() => (dragging = false)}
-      ondrop={dropFiles}>
-      {#key m ? "" : library.currentId}
-        <Editor bind:value={source} diagnostics={compiled.diagnostics} {costs} lang={i18n.lang} basic={progress.path === "basic"} />
-      {/key}
-    </div>
-    <div class={["flex min-h-6 flex-wrap items-center gap-x-4 gap-y-1 text-[0.8rem]", errorCount > 0 ? "text-bad" : "text-muted"]}>
-      {#if notice}
-        <span class="size-[7px] flex-none rounded-full bg-accent"></span><span class="text-ink">{notice}</span>
-      {:else if firstError}
-        <span class="size-[7px] flex-none rounded-full bg-bad shadow-[0_0_6px_var(--bad)]"></span>
-        {t("errors", errorCount)} — {t("line")} {firstError.line}: {message(firstError.code, firstError.args, i18n.lang)}
-      {:else if forbidden.length}
-        <span class="size-[7px] flex-none rounded-full bg-bad shadow-[0_0_6px_var(--bad)]"></span>
-        <span class="text-bad">{t("forbidden", forbidden.join(", "))}</span>
-      {:else if compiled.program}
-        <span class="size-[7px] flex-none rounded-full bg-ok shadow-[0_0_6px_var(--ok)]"></span>
-        {@render usage(t("codeUsage"), compiled.program.size, rules.maxCodeSize)}
-        {@render usage(t("memUsage"), compiled.program.globals, rules.memorySize - MIN_STACK)}
-        {#if fits}<span class="font-mono text-xs">{t("fitsClass", message("CLASS_" + fits, [], i18n.lang))}</span>{/if}
-        {#if warningCount}<span class="font-mono text-xs text-hot">{t("warnings", warningCount)}</span>{/if}
-      {/if}
-    </div>
-  </section>
+<!-- participants or mission, and the button that starts the match: beside
+     the arena on a narrow screen, at the top of the side column on a wide one -->
+{#snippet wrapToggle()}
+  <button class={["ml-auto grid size-8 flex-none place-items-center p-0", wrap && "border-accent bg-accent-soft text-accent"]}
+    aria-pressed={wrap} onclick={() => { wrap = !wrap; save("editor.wrap", wrap ? "1" : "0"); }} title={t("wrapHint")} aria-label={t("wrap")}>
+    <svg viewBox="0 0 16 16" aria-hidden="true" class="size-4">
+      <path d="M2 3.5h12M2 8h10a2.25 2.25 0 0 1 0 4.5H8.5M2 12.5h3.5" fill="none" stroke="currentColor" stroke-width="1.4" /><path d="M9.5 10.5v4l-2.6-2z" fill="currentColor" />
+    </svg>
+  </button>
+{/snippet}
 
-  <!-- arena -->
-  <section class="flex min-h-0 min-w-0 flex-col gap-2">
-    <div class="flex min-h-8 flex-wrap items-center gap-2">
-      {#if m}
-        <span class="flex flex-1 items-center gap-2.5 font-tech text-base font-semibold tracking-wide">
-          <span class="rounded-xs border border-accent px-1.5 text-[0.68rem] uppercase tracking-[0.14em] text-accent">{t("missionN", index + 1)}</span>
-          {m.title[i18n.lang]}
-        </span>
-      {:else}
+{#snippet setupBar()}
+  {@const fightTitle = m ? (!compiled.ok ? t("fixErrors") : forbidden.length ? t("forbidden", forbidden.join(", ")) : "") : readyCount < 2 ? t("needTwo") : ""}
+  {#if m}
+    <div class="flex min-h-8 flex-none items-center gap-2">
+      <span class="flex min-w-0 flex-1 items-center gap-2.5 font-tech text-base font-semibold tracking-wide">
+        <span class="flex-none rounded-xs border border-accent px-1.5 text-[0.68rem] uppercase tracking-[0.14em] text-accent">{t("missionN", index + 1)}</span>
+        <!-- on a wide screen the title is in the mission panel just below -->
+        {#if !wide}<span class="truncate">{m.title[i18n.lang]}</span>{/if}
+      </span>
+      <button class="btn-primary flex-none" onclick={fight} disabled={!canFight} title={fightTitle}>{t("fight")}</button>
+    </div>
+  {:else}
+    <div class="@container grid flex-none gap-1.5">
+      <div class="grid grid-cols-2 gap-1.5">
         {#each slots as _, i (i)}
-          <span class="flex min-w-0 flex-[1_1_6rem] items-center gap-1.5" style:--c={COLORS[i]}>
+          <span class="flex min-w-0 items-center gap-1.5" style:--c={COLORS[i]}>
             <span class="diamond size-[7px]"></span>
             <select class={["min-w-0 flex-1 px-1.5", slots[i] && !slotOk[i] && "border-bad text-bad"]} bind:value={slots[i]}
               aria-label={t("participantN", i + 1)} title={slots[i] && !slotOk[i] ? t("slotInvalid") : ""}>
@@ -407,49 +489,131 @@
             </select>
           </span>
         {/each}
-      {/if}
-      <button class="btn-primary" onclick={fight} disabled={m ? !canFight : readyCount < 2}
-        title={m ? (!compiled.ok ? t("fixErrors") : forbidden.length ? t("forbidden", forbidden.join(", ")) : "") : readyCount < 2 ? t("needTwo") : ""}>{t("fight")}</button>
-    </div>
-
-    <div class="min-w-0 xl:min-h-0 xl:flex-1" bind:clientWidth={slotW} bind:clientHeight={slotH}>
-      <Arena {frame} {names} colors={matchColors} size={arenaSize} {marks} zones={m?.zones} {hits} {stains} outLabel={t("outLabel")} label={t("arena")} themeKey={theme.resolved} />
-    </div>
-
-    <div class="flex min-h-8 flex-wrap items-center gap-2">
-      <button class="grid size-8 place-items-center p-0" onclick={togglePlay} disabled={!replay}
-        title={playing ? t("pause") : t("playBtn")} aria-label={playing ? t("pause") : t("playBtn")}>
-        <svg viewBox="0 0 16 16" aria-hidden="true" class="size-3.5">
-          {#if playing}<path d="M4 3h3v10H4zM9 3h3v10H9z" fill="currentColor" />{:else}<path d="M4 2.5v11l9-5.5z" fill="currentColor" />{/if}
-        </svg>
-      </button>
-      <button class="grid size-8 place-items-center p-0" onclick={() => { tick = 0; }} disabled={!replay} title={t("restart")} aria-label={t("restart")}>
-        <svg viewBox="0 0 16 16" aria-hidden="true" class="size-3.5"><path d="M3 3h2v10H3zM13 3v10L6 8z" fill="currentColor" /></svg>
-      </button>
-      <input class="min-w-20 flex-[1_1_6rem] accent-accent" type="range" min="0" max={lastTick} bind:value={tick} disabled={!replay} aria-label={t("tick")} />
-      <span class="font-mono text-xs text-muted">T {String(tick).padStart(5, "0")} / {String(lastTick).padStart(5, "0")}</span>
-      <select bind:value={speed} onchange={() => save("speed", String(speed))} aria-label={t("speed")} title={t("speed")}>
-        {#each SPEEDS as s (s)}<option value={s}>{s}×</option>{/each}
-      </select>
-      {#if !m}
-        <label class="flex items-center gap-1.5" title={t("classHint")}><span class="label-tech">{t("robotClass")}</span>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <!-- in a narrow column the labels stay only for screen readers (and in the tooltips) -->
+        <label class="flex items-center gap-1.5" title="{t('robotClass')}: {t('classHint')}"><span class="label-tech @max-[24rem]:sr-only">{t("robotClass")}</span>
           <select bind:value={klass} onchange={() => save("class", klass)}>
             {#each ROBOT_CLASSES as c (c.id)}
               <option value={c.id}>{message("CLASS_" + c.id, [], i18n.lang)}</option>
             {/each}
           </select>
         </label>
-        <label class="flex items-center gap-1.5"><span class="label-tech">{t("seed")}</span>
-          <input class="w-22 font-mono text-sm" type="number" bind:value={seed} /></label>
-        <button class="grid size-8 place-items-center p-0" onclick={() => (seed = Math.floor(Math.random() * 1_000_000))} title={t("newSeed")} aria-label={t("newSeed")}>
-          <svg viewBox="0 0 16 16" aria-hidden="true" class="size-3.5"><path d="M13.3 6.2A5.5 5.5 0 1 0 13.5 10" fill="none" stroke="currentColor" stroke-width="1.6" /><path d="M14 2.5v4.2H9.8z" fill="currentColor" /></svg>
+        <span class="flex items-center gap-1.5">
+          <label class="flex items-center gap-1.5" title={t("seed")}><span class="label-tech @max-[24rem]:sr-only">{t("seed")}</span>
+            <input class="w-22 font-mono text-sm" type="number" bind:value={seed} /></label>
+          <button class="grid size-8 place-items-center p-0" onclick={() => (seed = Math.floor(Math.random() * 1_000_000))} title={t("newSeed")} aria-label={t("newSeed")}>
+            <svg viewBox="0 0 16 16" aria-hidden="true" class="size-3.5"><path d="M13.3 6.2A5.5 5.5 0 1 0 13.5 10" fill="none" stroke="currentColor" stroke-width="1.6" /><path d="M14 2.5v4.2H9.8z" fill="currentColor" /></svg>
+          </button>
+        </span>
+        <button class="btn-primary ml-auto" onclick={fight} disabled={readyCount < 2} title={fightTitle}>{t("fight")}</button>
+      </div>
+    </div>
+  {/if}
+{/snippet}
+
+<div class="grid min-h-0 grid-cols-1 gap-3 md:grid-cols-2 xl:h-full xl:grid-cols-[minmax(24rem,3fr)_var(--arena)_minmax(17rem,2fr)]"
+  style:--arena="{arenaSize}px" bind:clientWidth={gridW}>
+  <!-- editor -->
+  <section class="flex min-h-0 min-w-0 flex-col gap-2">
+    {#if m}
+      <div class="flex min-h-8 flex-wrap items-center gap-2.5">
+        <h2 class="panel-title text-[0.8rem] text-ink" style:--mk={COLORS[0]}>{t("myRobot")}</h2>
+        <button class="px-2.5 py-0.5 text-xs" onclick={() => (source = starter())}>{t("resetCode")}</button>
+        <span class="text-xs text-dim">{t("undoHint")}</span>
+        {@render wrapToggle()}
+      </div>
+    {:else}
+      <div class="flex items-start gap-1.5">
+        <div class="min-w-0 flex-1"><RobotBar onchange={onLibraryChange} onnotice={(text) => (notice = text)} /></div>
+        {@render wrapToggle()}
+      </div>
+    {/if}
+    <div class={["relative h-[70vh] xl:h-auto xl:min-h-0 xl:flex-1", dragging && "outline outline-dashed outline-accent"]}
+      role="region" aria-label={t("editorLabel")}
+      ondragover={(e) => { if (!m && e.dataTransfer?.types.includes("Files")) { e.preventDefault(); dragging = true; } }}
+      ondragleave={() => (dragging = false)}
+      ondrop={dropFiles}>
+      {#key m ? "" : library.currentId}
+        <Editor bind:value={source} diagnostics={compiled.diagnostics} {costs} lang={i18n.lang} basic={progress.path === "basic"}
+          debug={debugOn} execLine={dbgView?.line ?? 0} bind:breakpoints {wrap} />
+      {/key}
+    </div>
+    {#if dbgView}
+      <!-- step by step: the buttons stay under the code -->
+      <div class="flex min-h-6 flex-wrap items-center gap-2">
+        <button class="flex items-center gap-1.5 px-2.5 py-0.5 text-xs" onclick={() => debugStep("over")} disabled={dbgView.atEnd} title={t("stepLineHint")}>
+          <svg viewBox="0 0 16 16" aria-hidden="true" class="size-3.5"><path d="M3 9.5a5 5 0 0 1 10 0" fill="none" stroke="currentColor" stroke-width="1.6" /><path d="M14.6 6.6l-1.3 4.2-3.6-2.5z" fill="currentColor" /><circle cx="8" cy="13.5" r="1.5" fill="currentColor" /></svg>
+          {t("stepLine")}
         </button>
-      {/if}
+        <button class="flex items-center gap-1.5 px-2.5 py-0.5 text-xs" onclick={() => debugStep("into")} disabled={dbgView.atEnd} title={t("stepIntoHint")}>
+          <svg viewBox="0 0 16 16" aria-hidden="true" class="size-3.5"><path d="M8 1.5v7" stroke="currentColor" stroke-width="1.6" /><path d="M4.5 6.5h7L8 10.5z" fill="currentColor" /><circle cx="8" cy="13.5" r="1.5" fill="currentColor" /></svg>
+          {t("stepInto")}
+        </button>
+        <button class="flex items-center gap-1.5 px-2.5 py-0.5 text-xs" onclick={() => debugStep("tick")} disabled={dbgView.atEnd} title={t("stepTickHint")}>
+          <svg viewBox="0 0 16 16" aria-hidden="true" class="size-3.5"><path d="M2 8h8" stroke="currentColor" stroke-width="1.6" /><path d="M8.5 4.5v7l4-3.5z" fill="currentColor" /><path d="M13 3h1.6v10H13z" fill="currentColor" /></svg>
+          {t("stepTick")}
+        </button>
+        <span class={["ml-auto font-mono text-xs", dbgView.cycles <= 0 ? "text-hot" : "text-muted"]}>{t("dbgCycles", dbgView.tick, dbgView.cycles, rules.cyclesPerTick)}</span>
+      </div>
+    {:else}
+      <div class={["flex min-h-6 flex-wrap items-center gap-x-4 gap-y-1 text-[0.8rem]", errorCount > 0 ? "text-bad" : "text-muted"]}>
+        {#if notice}
+          <span class="size-[7px] flex-none rounded-full bg-accent"></span><span class="text-ink">{notice}</span>
+        {:else if firstError}
+          <span class="size-[7px] flex-none rounded-full bg-bad shadow-[0_0_6px_var(--bad)]"></span>
+          {t("errors", errorCount)} — {t("line")} {firstError.line}: {message(firstError.code, firstError.args, i18n.lang)}
+        {:else if forbidden.length}
+          <span class="size-[7px] flex-none rounded-full bg-bad shadow-[0_0_6px_var(--bad)]"></span>
+          <span class="text-bad">{t("forbidden", forbidden.join(", "))}</span>
+        {:else if compiled.program}
+          <span class="size-[7px] flex-none rounded-full bg-ok shadow-[0_0_6px_var(--ok)]"></span>
+          {@render usage(t("codeUsage"), compiled.program.size, rules.maxCodeSize)}
+          {@render usage(t("memUsage"), compiled.program.globals, rules.memorySize - MIN_STACK)}
+          {#if fits}<span class="font-mono text-xs">{t("fitsClass", message("CLASS_" + fits, [], i18n.lang))}</span>{/if}
+          {#if warningCount}<span class="font-mono text-xs text-hot">{t("warnings", warningCount)}</span>{/if}
+        {/if}
+      </div>
+    {/if}
+  </section>
+
+  <!-- arena: only the field and the playback controls, so that it is as large as possible -->
+  <section class="flex min-h-0 min-w-0 flex-col gap-2">
+    {#if !wide}{@render setupBar()}{/if}
+
+    <div class="min-w-0 xl:min-h-0 xl:flex-1" bind:clientWidth={slotW} bind:clientHeight={slotH}>
+      <Arena {frame} {names} colors={matchColors} size={arenaSize} {marks} zones={m?.zones} {hits} {stains} outLabel={t("outLabel")} label={t("arena")} themeKey={theme.resolved} />
+    </div>
+
+    <div class="flex min-h-8 flex-none items-center gap-2">
+      <button class="grid size-8 flex-none place-items-center p-0" onclick={togglePlay} disabled={!replay}
+        title={playing ? t("pause") : t("playBtn")} aria-label={playing ? t("pause") : t("playBtn")}>
+        <svg viewBox="0 0 16 16" aria-hidden="true" class="size-3.5">
+          {#if playing}<path d="M4 3h3v10H4zM9 3h3v10H9z" fill="currentColor" />{:else}<path d="M4 2.5v11l9-5.5z" fill="currentColor" />{/if}
+        </svg>
+      </button>
+      <button class="grid size-8 flex-none place-items-center p-0" onclick={() => { tick = 0; }} disabled={!replay} title={t("restart")} aria-label={t("restart")}>
+        <svg viewBox="0 0 16 16" aria-hidden="true" class="size-3.5"><path d="M3 3h2v10H3zM13 3v10L6 8z" fill="currentColor" /></svg>
+      </button>
+      <input class="min-w-12 flex-1 accent-accent" type="range" min="0" max={lastTick} bind:value={tick} disabled={!replay} aria-label={t("tick")} />
+      <span class="whitespace-nowrap font-mono text-xs text-muted">T {String(tick).padStart(5, "0")} / {String(lastTick).padStart(5, "0")}</span>
+      <select class="flex-none" bind:value={speed} onchange={() => save("speed", String(speed))} aria-label={t("speed")} title={t("speed")}>
+        {#each SPEEDS as s (s)}<option value={s}>{s}×</option>{/each}
+      </select>
+      <button class={["flex flex-none items-center gap-1.5 px-2.5 text-xs", debugOn && "border-accent bg-accent-soft text-accent"]}
+        aria-pressed={debugOn} onclick={() => (debugOn = !debugOn)} title={t("stepModeHint")}>
+        <svg viewBox="0 0 16 16" aria-hidden="true" class="size-3.5">
+          <path d="M3 4h10M3 8h6M3 12h10" stroke="currentColor" stroke-width="1.6" /><path d="M11 5.5v5l3.5-2.5z" fill="currentColor" />
+        </svg>
+        {t("stepMode")}
+      </button>
     </div>
   </section>
 
   <!-- side column -->
-  <aside class="flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden md:col-span-2 xl:col-span-1">
+  <aside class="flex min-h-0 min-w-0 flex-col gap-2 overflow-y-auto md:col-span-2 xl:col-span-1">
+    {#if wide}{@render setupBar()}{/if}
+
     {#if m}
       <div class="panel min-h-24 flex-[0_1_auto] overflow-y-auto px-3.5 pt-2.5 pb-3 text-[0.88rem] [&_code]:rounded-xs [&_code]:bg-surface-3 [&_code]:px-1 [&_code]:text-[0.88em] [&_p]:my-1.5 [&_p]:leading-normal">
         <div class="flex items-center justify-between">
@@ -484,12 +648,26 @@
       <div class="panel flex-none p-2.5 text-center font-tech text-lg font-bold tracking-wide">{resultText}</div>
     {/if}
 
+    {#if debugOn}
+      <div class="panel flex min-h-36 flex-[1_1_auto] flex-col">
+        <h3 class="panel-title border-b border-line px-3 py-2" style:--mk="var(--hot)">{dbgView ? t("variables") : t("stepMode")}</h3>
+        <div class="min-h-0 flex-1 overflow-y-auto px-3 py-1.5">
+          {#if dbgMessage}<p class={["mt-0 mb-1.5 text-xs", dbgStop === "error" ? "text-bad" : "text-hot"]}>{dbgMessage}</p>{/if}
+          {#if dbgView}
+            <DebugPanel stack={dbgView.stack} globals={dbgView.globals} locals={dbgView.locals} previous={dbgPrevious} />
+          {:else}
+            <p class="m-0 text-xs text-dim">{t("stepModeHint")}</p>
+          {/if}
+        </div>
+      </div>
+    {/if}
+
     {#if frame}
-      <div class="grid flex-none grid-cols-[repeat(auto-fill,minmax(11rem,1fr))] gap-1.5">
+      <div class="grid flex-none grid-cols-[repeat(auto-fill,minmax(8rem,1fr))] gap-1.5">
         {#each frame.robots as r, i (i)}
           <div class={["panel px-2.5 pt-1.5 pb-2", r.out && "opacity-60"]} style:--c={matchColors[i]}>
-            <div class="flex items-center gap-2 font-tech text-[0.9rem] font-semibold tracking-wide">
-              <span class="diamond shadow-[0_0_6px_var(--c)]"></span>{names[i]}
+            <div class="flex min-w-0 items-center gap-2 font-tech text-[0.9rem] font-semibold tracking-wide">
+              <span class="diamond shadow-[0_0_6px_var(--c)]"></span><span class="truncate">{names[i]}</span>
               <span class="ml-auto font-mono text-xs">{r.paint}%</span>
             </div>
             <!-- paint on the robot, split by who threw it -->
@@ -498,19 +676,22 @@
                 {#if amount > 0}<div class="h-full" style:width="{amount}%" style:background={matchColors[k] ?? WALL_PAINT}></div>{/if}
               {/each}
             </div>
-            <div class="flex flex-wrap gap-x-3 font-mono text-[0.68rem] text-muted">
-              {#if r.out}<span class="font-semibold text-(--c)">{t("outOfGame")}</span>
-              {:else}<span>{t("speedLabel")} {r.speed}%</span><span>{cyclesLastTick[i]} {t("cyclesTick")}</span>{/if}
-            </div>
+            <!-- step by step the cards are smaller, to leave room for the variables -->
+            {#if !debugOn || r.out}
+              <div class="flex flex-wrap gap-x-3 font-mono text-[0.68rem] text-muted">
+                {#if r.out}<span class="font-semibold text-(--c)">{t("outOfGame")}</span>
+                {:else}<span>{t("speedLabel")} {r.speed}%</span><span>{cyclesLastTick[i]} {t("cyclesTick")}</span>{/if}
+              </div>
+            {/if}
           </div>
         {/each}
       </div>
-    {:else if !m}
+    {:else if !m && !debugOn}
       <p class="m-0 text-xs text-dim">{t("noMatch")}</p>
     {/if}
 
-    {#if profile}
-      <details class="panel flex-none px-3 py-2 text-[0.85rem]" open>
+    {#if profile && !debugOn}
+      <details class="panel min-h-20 flex-[0_8_auto] overflow-y-auto px-3 py-2 text-[0.85rem]" open>
         <summary class="cursor-pointer list-none"><span class="panel-title" style:--mk="var(--hot)">{t("profile")}</span></summary>
         <p class="mt-1 mb-0 text-xs text-dim">{t("profileHint")}</p>
         <ol class="mt-1.5 grid list-none gap-0.5 p-0">
@@ -526,7 +707,7 @@
       </details>
     {/if}
 
-    <div class="panel flex min-h-28 flex-col xl:flex-1">
+    <div class={["panel flex flex-col", debugOn ? "min-h-24 xl:flex-[0_1_9rem]" : "min-h-28 xl:flex-1"]}>
       <h3 class="panel-title border-b border-line px-3 py-2">{t("console")}</h3>
       <div class="max-h-56 overflow-y-auto px-3 py-1.5 font-mono text-[0.74rem] leading-normal xl:max-h-none xl:min-h-0 xl:flex-1" {@attach scrollToEnd}>
         {#each visibleLog as e (e.id)}

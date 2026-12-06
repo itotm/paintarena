@@ -208,10 +208,31 @@ export class Match implements Host {
   /** Advances by one tick. */
   step(): void {
     if (this.finished) return;
+    this.beginTick();
+    this.runRobots(0, this.robots.length);
+    this.endTick();
+  }
+
+  // The three phases of step(), separate for the debugger, which runs
+  // one of the robots an instruction at a time in between.
+
+  /** Starts a new tick. */
+  beginTick(): void {
     this.tick++;
     if (this.recording) this.events = [];
+  }
+
+  /** Runs the programs of the robots from index `from` (inclusive) to `to` (exclusive). */
+  runRobots(from: number, to: number): void {
     const budget = this.rules.cyclesPerTick;
-    for (const r of this.robots) if (!r.out) runTick(r, this, budget);
+    for (let i = from; i < to; i++) {
+      const r = this.robots[i];
+      if (!r.out) runTick(r, this, budget);
+    }
+  }
+
+  /** Ends the tick: physics, then the check for the end of the match. */
+  endTick(): void {
     this.physics();
     this.checkEnd();
   }

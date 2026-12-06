@@ -29,6 +29,7 @@
     { id: "costs", it: "Costo delle istruzioni", en: "Instruction costs" },
     { id: "errors", it: "Errori durante la partita", en: "Errors during the match" },
     { id: "editor", it: "L'editor", en: "The editor" },
+    { id: "debug", it: "Passo passo", en: "Step by step" },
     { id: "data", it: "I tuoi dati", en: "Your data" },
   ];
   const flat = TOC.flatMap((t) => [t, ...(t.children ?? [])]);
@@ -70,6 +71,7 @@
     ["Alt+↑ / Alt+↓", "sposta la riga in su o in giù", "moves the line up or down"],
     ["Tab / Shift+Tab", "rientra / riduce il rientro delle righe selezionate", "indents / unindents the selected lines"],
     ["Ctrl+Shift+[ / ]", "ripiega / apre il blocco (anche con ▾ accanto ai numeri di riga)", "folds / unfolds the block (also with ▾ next to the line numbers)"],
+    ["F8 / F9", "nel passo passo: Riga / Entra", "in step by step: Line / Into"],
   ];
 
   // --- navigation ---
@@ -370,8 +372,8 @@ fn main() {                // the robot starts here
     <section id="m-editor" data-toc="editor">
       {@render heading("editor")}
       <p>{it
-        ? "Mentre scrivi, l'editor propone funzioni di sistema, costanti, parole chiave e le funzioni e variabili del tuo programma, con il costo in cicli e una breve descrizione. Nel percorso base le funzioni a coordinate vengono proposte per prime e sin, cos e atan2 sono segnate come avanzate. Le parole chiave come if, while, for e loop inseriscono il blocco intero: con Tab passi da un campo al successivo. Dentro le parentesi di una chiamata compare la firma della funzione, con l'argomento che stai scrivendo evidenziato; passando con il mouse su un nome vedi cos'è e dov'è definito."
-        : "As you type, the editor suggests system functions, constants, keywords and your program's own functions and variables, with their cycle cost and a short description. In the basic path the coordinate functions are suggested first and sin, cos and atan2 are marked as advanced. Keywords like if, while, for and loop insert the whole block: Tab moves to the next field. Inside the parentheses of a call the function signature appears, with the argument you are typing highlighted; hovering over a name shows what it is and where it is defined."}</p>
+        ? "Mentre scrivi, l'editor propone funzioni di sistema, costanti, parole chiave e le funzioni e variabili del tuo programma, con il costo in cicli e una breve descrizione. Nel percorso base le funzioni a coordinate vengono proposte per prime e sin, cos e atan2 sono segnate come avanzate. Le parole chiave come if, while, for e loop inseriscono il blocco intero: con Tab passi da un campo al successivo. Dentro le parentesi di una chiamata compare la firma della funzione, con l'argomento che stai scrivendo evidenziato; passando con il mouse su un nome vedi cos'è e dov'è definito. Il pulsante con la freccia che torna indietro, sopra l'editor a destra, manda a capo le righe troppo lunghe per lo spazio disponibile."
+        : "As you type, the editor suggests system functions, constants, keywords and your program's own functions and variables, with their cycle cost and a short description. In the basic path the coordinate functions are suggested first and sin, cos and atan2 are marked as advanced. Keywords like if, while, for and loop insert the whole block: Tab moves to the next field. Inside the parentheses of a call the function signature appears, with the argument you are typing highlighted; hovering over a name shows what it is and where it is defined. The button with the arrow turning back, above the editor on the right, wraps the lines too long for the space available."}</p>
       <div class="table-wrap">
         <table>
           <thead><tr><th>{it ? "Tasti" : "Keys"}</th><th>{it ? "Azione" : "Action"}</th></tr></thead>
@@ -382,6 +384,19 @@ fn main() {                // the robot starts here
           </tbody>
         </table>
       </div>
+    </section>
+
+    <section id="m-debug" data-toc="debug">
+      {@render heading("debug")}
+      <p>{it
+        ? "Con il pulsante «Passo passo» sotto l'arena la partita parte in pausa e puoi seguire il tuo robot un'istruzione alla volta: nell'editor è evidenziata la riga che sta per eseguire, e a destra vedi i valori delle sue variabili (quelli appena cambiati sono colorati) e le funzioni in corso. Gli altri robot e il mondo vanno avanti normalmente: è la stessa partita che si vede senza il passo passo."
+        : "With the “Step by step” button under the arena the match starts paused and you can follow your robot one instruction at a time: the editor highlights the line it is about to run, and on the right you see the values of its variables (those that just changed are coloured) and the functions being run. The other robots and the world go on as usual: it is the same match you see without step by step."}</p>
+      <ul>
+        <li>{it ? "Riga (F8) esegue la riga evidenziata e si ferma alla prossima; Entra (F9) fa lo stesso ma entra nelle funzioni chiamate dalla riga; Fine tick esegue fino a quando il robot ha finito i cicli del tick." : "Line (F8) runs the highlighted line and stops at the next one; Into (F9) does the same but goes into the functions the line calls; End tick runs until the robot has used up the tick's cycles."}</li>
+        <li>{it ? "Una riga può costare più dei cicli rimasti nel tick: allora finisce nel tick successivo, e intanto il mondo si muove. Sotto l'editor vedi il tick e i cicli che restano." : "A line can cost more than the cycles left in the tick: then it ends in the next tick, and meanwhile the world moves. Under the editor you see the tick and the cycles left."}</li>
+        <li>{it ? "Un clic a sinistra dei numeri di riga mette un punto di interruzione: con Avvia la partita va avanti alla velocità scelta e si ferma quando il robot arriva su quella riga." : "A click left of the line numbers sets a breakpoint: with Play the match goes on at the chosen speed and stops when the robot reaches that line."}</li>
+        <li>{it ? "Se cambi il codice il passo passo si ferma: premi «In campo!» per ripartire." : "If you change the code, step by step stops: press “Let's play!” to start again."}</li>
+      </ul>
     </section>
 
     <section id="m-data" data-toc="data">
