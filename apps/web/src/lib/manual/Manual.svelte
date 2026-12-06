@@ -139,12 +139,13 @@
 
 <div class="mx-auto grid max-w-[74rem] gap-x-10 lg:grid-cols-[14rem_minmax(0,52rem)]">
   <!-- index: fixed on the left on wide screens, a drop-down list on narrow ones -->
-  <nav class="max-lg:mb-2 lg:sticky lg:top-0 lg:max-h-[calc(100vh-74px)] lg:self-start lg:overflow-y-auto lg:py-4" aria-label={it ? "Indice del manuale" : "Manual contents"}>
+  <nav class="max-lg:mb-2 lg:sticky lg:top-0 lg:self-start lg:py-4" aria-label={it ? "Indice del manuale" : "Manual contents"}>
     <button class="w-full text-left lg:hidden" aria-expanded={tocOpen} onclick={() => (tocOpen = !tocOpen)}>
       {tocOpen ? "▾" : "▸"} {it ? "Indice" : "Contents"} · <span class="font-normal text-muted">{title(active)}</span>
     </button>
-    <div class={["max-lg:panel max-lg:mt-1 max-lg:p-2", !tocOpen && "max-lg:hidden"]}>
-      <p class="label-tech mt-0 mb-2 max-lg:hidden">{it ? "Indice" : "Contents"}</p>
+    <!-- on wide screens the box scrolls by itself if the index is taller than the window -->
+    <div class={["panel p-2 [scrollbar-width:thin] max-lg:mt-1 lg:max-h-[calc(100vh-74px-2rem)] lg:overflow-y-auto lg:px-2.5 lg:py-3", !tocOpen && "max-lg:hidden"]}>
+      <p class="label-tech mt-0 mb-2 px-2 max-lg:hidden">{it ? "Indice" : "Contents"}</p>
       {@render tocList(TOC, 0)}
     </div>
   </nav>
