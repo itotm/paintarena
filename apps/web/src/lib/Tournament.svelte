@@ -7,7 +7,7 @@
   import { allRefs, library, resolveRef, sampleRef, type RobotRef } from "./library.svelte.ts";
   import { samples } from "./samples.ts";
   import { load, save } from "./storage.ts";
-  import { runTournament, threadCount } from "./tournament/runner.ts";
+  import { runTournament, threadCount, type Progress } from "./tournament/runner.ts";
   import LineChart from "./tournament/LineChart.svelte";
   import Histogram from "./tournament/Histogram.svelte";
   import Heatmap from "./tournament/Heatmap.svelte";
@@ -16,6 +16,8 @@
   const PRESETS = [1_000, 10_000, 100_000];
   const MAX_MATCHES = 10_000_000;
   const HISTORY_POINTS = 240;
+  /** Least time between two updates of standings and charts, in ms: drawing them is slow on old computers. */
+  const REDRAW_MS = 250;
 
   // --- settings (remembered between visits) ---
   function savedJson<T>(key: string, ok: (v: unknown) => boolean, fallback: T): T {
@@ -96,22 +98,33 @@
     seconds = 0;
     history = [];
     running = true;
+    // results arrive many times a second: they are collected here and shown every REDRAW_MS
+    let points: { done: number; values: number[] }[] = [];
+    let last: Progress | null = null;
+    let shownAt = -Infinity;
+    const show = () => {
+      if (!last) return;
+      shownAt = performance.now();
+      // shallow copy: the statistics change in place
+      stats = { ...last.stats };
+      done = last.done;
+      seconds = last.seconds;
+      history = points;
+    };
     const handle = runTournament(
       { sources: list.map((e) => resolveRef(e.ref)!.source), rules, size, matches, seed },
       (p) => {
-        // shallow copy: the statistics change in place
-        stats = { ...p.stats };
-        done = p.done;
-        seconds = p.seconds;
+        last = p;
         const values = p.stats.played.map((pl, k) => (pl ? (p.stats.wins[k] / pl) * 100 : 0));
-        let h = [...history, { done: p.done, values }];
+        points = [...points, { done: p.done, values }];
         // at most HISTORY_POINTS points: if there are too many, every other one is kept
-        if (h.length > HISTORY_POINTS) h = h.filter((_, i) => i % 2 === 0 || i === h.length - 1);
-        history = h;
+        if (points.length > HISTORY_POINTS) points = points.filter((_, i) => i % 2 === 0 || i === points.length - 1);
+        if (performance.now() - shownAt >= REDRAW_MS) show();
       },
     );
     stopFn = handle.stop;
-    handle.finished.then(() => { running = false; stopFn = null; });
+    // at the end, or when stopped, the last results are always shown
+    handle.finished.then(() => { show(); running = false; stopFn = null; });
   }
 
   function stop() {

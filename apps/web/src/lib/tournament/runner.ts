@@ -20,9 +20,13 @@ export interface Progress {
   seconds: number;
 }
 
+/**
+ * Half of the CPU's threads: the computer stays responsive, and with two threads
+ * per core the other half would add almost no speed.
+ */
 export function threadCount(): number {
   const n = typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 4 : 4;
-  return Math.max(1, Math.min(16, n - 1));
+  return Math.max(1, Math.min(16, Math.floor(n / 2)));
 }
 
 /**
